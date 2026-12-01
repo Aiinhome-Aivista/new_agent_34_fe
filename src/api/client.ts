@@ -165,7 +165,57 @@ export interface ConnectorTestResult {
   health_status: 'HEALTHY' | 'DEGRADED' | 'UNAVAILABLE';
 }
 
+export interface BatchIngestionJob {
+  id: string;
+  job_id: string;
+  filename: string;
+  source_type: 'MANUAL_UPLOAD' | 'AUTO_POLLER' | string;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'EMPTY' | string;
+  auto_investigate: boolean;
+  total_rows: number;
+  processed_rows: number;
+  current: number;
+  total: number;
+  ingested_count: number;
+  ingested: number;
+  failed_count: number;
+  progress_percent: number;
+  percent: number;
+  current_item_id?: string | null;
+  message: string;
+  status_message: string;
+  error_message?: string | null;
+  created_by_user_id?: string | null;
+  created_by_name?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  triggered_cases?: any[];
+  errors?: Array<{ row_number: number; user_id?: string; email?: string; error: string }>;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+
+function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  try {
+    const token = localStorage.getItem('fraudops_token');
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    const rawUser = localStorage.getItem('fraudops_user');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      if (parsed?.id) {
+        headers['X-User-Id'] = parsed.id;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return headers;
+}
 
 export const apiClient = {
   async getHealth() {
@@ -495,6 +545,68 @@ export const apiClient = {
 
   getSampleTemplateUrl(): string {
     return `${API_BASE}/ingest/template`;
+  },
+
+  async startBatchJob(formData: FormData): Promise<BatchIngestionJob> {
+    const res = await fetch(`${API_BASE}/ingest/jobs`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: formData,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to start batch ingestion job');
+    }
+    return res.json();
+  },
+
+  async getBatchJobs(params: {
+    source_type?: string;
+    scope?: 'mine' | 'all';
+    limit?: number;
+  } = {}): Promise<{ items: BatchIngestionJob[]; scope: string; source_type: string }> {
+    const query = new URLSearchParams();
+    if (params.source_type) query.set('source_type', params.source_type);
+    if (params.scope) query.set('scope', params.scope);
+    if (params.limit) query.set('limit', String(params.limit));
+
+    const res = await fetch(`${API_BASE}/ingest/jobs?${query.toString()}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch batch ingestion jobs');
+    }
+    return res.json();
+  },
+
+  async getBatchJobDetails(jobId: string): Promise<BatchIngestionJob> {
+    const res = await fetch(`${API_BASE}/ingest/jobs/${encodeURIComponent(jobId)}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch batch ingestion job details');
+    }
+    return res.json();
+  },
+
+  async getActiveOrLatestBatchJob(params: {
+    source_type?: string;
+    scope?: 'mine' | 'all';
+  } = {}): Promise<{ job: BatchIngestionJob | null }> {
+    const query = new URLSearchParams();
+    if (params.source_type) query.set('source_type', params.source_type);
+    if (params.scope) query.set('scope', params.scope);
+
+    const res = await fetch(`${API_BASE}/ingest/jobs/active?${query.toString()}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch active batch job');
+    }
+    return res.json();
   },
 
   // -------------------------------------------------------------

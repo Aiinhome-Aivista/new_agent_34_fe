@@ -5,7 +5,7 @@ import { useGlobalLoader } from '../context/LoadingContext';
 import type { PersonaUser } from '../api/client';
 
 interface LoginPageProps {
-  onLogin: (user: { name: string; role: string; email: string; id?: string }) => void;
+  onLogin: (user: { name: string; role: string; email: string; id?: string; token?: string }) => void;
   onBack?: () => void;
 }
 
@@ -108,6 +108,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLogin, onBack }) => {
         role: res.user.role,
         email: res.user.email,
         id: res.user.id,
+        token: res.token,
       });
     } catch (err: any) {
       setError(err.message || 'Authentication failed. Please verify your credentials.');

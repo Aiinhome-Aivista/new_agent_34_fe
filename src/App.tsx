@@ -94,11 +94,15 @@ function AppInner() {
     }
   }, [selectedCaseId]);
 
-  const handleLogin = (u: User) => {
-    setUser(u);
+  const handleLogin = (u: User & { token?: string }) => {
+    const cleanUser: User = { id: u.id, name: u.name, role: u.role, email: u.email };
+    setUser(cleanUser);
     setCurrentTab('dashboard');
     setPage('app');
-    localStorage.setItem('fraudops_user', JSON.stringify(u));
+    localStorage.setItem('fraudops_user', JSON.stringify(cleanUser));
+    if (u.token) {
+      localStorage.setItem('fraudops_token', u.token);
+    }
     localStorage.setItem('fraudops_page', 'app');
     localStorage.setItem('fraudops_tab', 'dashboard');
   };
@@ -109,6 +113,7 @@ function AppInner() {
     setSelectedCaseId(null);
     setPage('landing');
     localStorage.removeItem('fraudops_user');
+    localStorage.removeItem('fraudops_token');
     localStorage.removeItem('fraudops_page');
     localStorage.removeItem('fraudops_tab');
     localStorage.removeItem('fraudops_case_id');
@@ -327,6 +332,7 @@ function AppInner() {
             )} */}
             {currentTab === 'batch-ingest' && (
               <BatchIngestView
+                currentUser={user}
                 onNavigateToCase={handleSelectCase}
                 onNavigateToQueue={() => {
                   setSelectedCaseId(null);
