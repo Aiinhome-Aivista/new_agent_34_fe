@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -51,7 +51,17 @@ export const EvidenceSubmissionPortal: React.FC = () => {
   const [claimedAmount, setClaimedAmount] = useState('');
   const [paymentMethodDetails, setPaymentMethodDetails] = useState('');
   const [userExplanation, setUserExplanation] = useState('');
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+
+
+  // Per-Document Upload Slot State
+  interface DocSlot {
+    file: File | null;
+    validating: boolean;
+    valid: boolean;
+    error: string | null;
+    reason: string | null;
+  }
+  const [docSlots, setDocSlots] = useState<Record<string, DocSlot>>({});
   const [certified, setCertified] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -60,8 +70,27 @@ export const EvidenceSubmissionPortal: React.FC = () => {
   const [submissionReceipt, setSubmissionReceipt] = useState<any | null>(null);
   const [copiedReceipt, setCopiedReceipt] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const cameraInputRef = useRef<HTMLInputElement>(null);
+
+
+  // Ensure the entire page, html and body are strictly in light mode for the customer portal
+  useEffect(() => {
+    const html = document.documentElement;
+    const body = document.body;
+    const prevTheme = html.getAttribute('data-theme');
+    const prevBodyBg = body.style.backgroundColor;
+
+    html.setAttribute('data-theme', 'light');
+    body.style.backgroundColor = '#F1F5F9';
+
+    return () => {
+      if (prevTheme) {
+        html.setAttribute('data-theme', prevTheme);
+      } else {
+        html.removeAttribute('data-theme');
+      }
+      body.style.backgroundColor = prevBodyBg;
+    };
+  }, []);
 
   // 1. Initial Token Context Verification
   useEffect(() => {
@@ -186,26 +215,78 @@ export const EvidenceSubmissionPortal: React.FC = () => {
     }
   };
 
-  // File dropzone handlers
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!e.target.files) return;
-    const incoming = Array.from(e.target.files);
-    setSelectedFiles((prev) => [...prev, ...incoming]);
-    // Reset file input
-    e.target.value = '';
+  // Normalized requested documents list
+  const requestedDocs: { key: string; label: string }[] =
+    portalData?.requested_documents && portalData.requested_documents.length > 0
+      ? portalData.requested_documents.map((d: any, i: number) =>
+          typeof d === 'string'
+            ? { key: `DOC_${i}`, label: d }
+            : { key: d.key || `DOC_${i}`, label: d.label || d.key || `Document ${i + 1}` }
+        )
+      : [{ key: 'SUPPORTING_DOC', label: 'Supporting Evidence Document' }];
+
+  // Slot-specific File Selection & Pre-Upload Relevance Validation
+  const handleSlotFileSelect = async (docKey: string, docLabel: string, file: File) => {
+    setSubmitError(null);
+    setDocSlots((prev) => ({
+      ...prev,
+      [docKey]: { file, validating: true, valid: false, error: null, reason: null },
+    }));
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('doc_type_key', docKey);
+      formData.append('doc_type_label', docLabel);
+
+      const res = await apiClient.validateDocumentRelevance(formData);
+      if (res.is_relevant) {
+        setDocSlots((prev) => ({
+          ...prev,
+          [docKey]: { file, validating: false, valid: true, error: null, reason: res.reason },
+        }));
+      } else {
+        setDocSlots((prev) => ({
+          ...prev,
+          [docKey]: {
+            file: null,
+            validating: false,
+            valid: false,
+            error: res.reason || `The selected file is not relevant to '${docLabel}'. Please upload an authentic ${docLabel}.`,
+            reason: null,
+          },
+        }));
+      }
+    } catch (err: any) {
+      setDocSlots((prev) => ({
+        ...prev,
+        [docKey]: {
+          file: null,
+          validating: false,
+          valid: false,
+          error: err.message || 'Relevance validation check failed. Please check the file format.',
+          reason: null,
+        },
+      }));
+    }
   };
 
-  const handleRemoveFile = (index: number) => {
-    setSelectedFiles((prev) => prev.filter((_, i) => i !== index));
+  const handleSlotRemoveFile = (docKey: string) => {
+    setDocSlots((prev) => {
+      const copy = { ...prev };
+      delete copy[docKey];
+      return copy;
+    });
   };
 
-  // 4. Submit Evidence Handler
+  // 4. Submit Evidence Handler with Per-Document Association
   const handleSubmitEvidence = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
 
-    if (selectedFiles.length === 0) {
-      setSubmitError('Please attach at least one document or image proof.');
+    const missingDocs = requestedDocs.filter((d) => !docSlots[d.key]?.file || !docSlots[d.key]?.valid);
+    if (missingDocs.length > 0) {
+      setSubmitError(`Please attach and validate all required documents: ${missingDocs.map((m) => m.label).join(', ')}`);
       return;
     }
 
@@ -229,9 +310,15 @@ export const EvidenceSubmissionPortal: React.FC = () => {
       formData.append('payment_method_details', paymentMethodDetails);
       formData.append('user_explanation', userExplanation.trim());
 
-      selectedFiles.forEach((f) => {
-        formData.append('files', f);
+      const docTypesMetadata: Record<string, { key: string; label: string }> = {};
+      requestedDocs.forEach((d) => {
+        const slot = docSlots[d.key];
+        if (slot?.file) {
+          formData.append('files', slot.file);
+          docTypesMetadata[slot.file.name] = { key: d.key, label: d.label };
+        }
       });
+      formData.append('doc_types_metadata', JSON.stringify(docTypesMetadata));
 
       const res = await apiClient.submitPortalEvidence(formData);
       setSubmissionReceipt(res);
@@ -256,9 +343,9 @@ export const EvidenceSubmissionPortal: React.FC = () => {
       <div style={containerStyle}>
         <div style={cardStyle}>
           <div style={{ textAlign: 'center', padding: '48px 24px' }}>
-            <RefreshCw size={36} className="animate-spin" style={{ color: 'var(--color-primary, #FF5A14)', margin: '0 auto 16px' }} />
+            <RefreshCw size={36} className="animate-spin" style={{ color: '#FF5A14', margin: '0 auto 16px' }} />
             <h2 style={{ fontSize: '1.2rem', fontWeight: 700, margin: '0 0 8px' }}>Validating Security Link...</h2>
-            <p style={{ color: 'var(--color-text-secondary, #6B7280)', fontSize: '0.88rem' }}>
+            <p style={{ color: '#64748B', fontSize: '0.88rem' }}>
               Establishing end-to-end encrypted channel with Fraud Operations Vault.
             </p>
           </div>
@@ -286,10 +373,10 @@ export const EvidenceSubmissionPortal: React.FC = () => {
             </div>
           )}
 
-          <h2 style={{ fontSize: '1.35rem', fontWeight: 800, margin: '16px 0 8px', color: 'var(--color-text-primary, #111827)' }}>
+          <h2 style={{ fontSize: '1.35rem', fontWeight: 800, margin: '16px 0 8px', color: '#0F172A' }}>
             {errorState.title}
           </h2>
-          <p style={{ color: 'var(--color-text-secondary, #4B5563)', fontSize: '0.9rem', lineHeight: 1.6, marginBottom: '24px' }}>
+          <p style={{ color: '#475569', fontSize: '0.9rem', lineHeight: 1.6, marginBottom: '24px' }}>
             {errorState.message}
           </p>
 
@@ -297,10 +384,10 @@ export const EvidenceSubmissionPortal: React.FC = () => {
             style={{
               padding: '14px',
               borderRadius: '8px',
-              backgroundColor: 'var(--color-input-background, #F9FAFB)',
-              border: '1px solid var(--color-border, #E5E7EB)',
+              backgroundColor: '#F8FAFC',
+              border: '1px solid #E2E8F0',
               fontSize: '0.78rem',
-              color: 'var(--color-text-secondary, #6B7280)',
+              color: '#64748B',
               textAlign: 'left',
               display: 'flex',
               alignItems: 'center',
@@ -322,14 +409,15 @@ export const EvidenceSubmissionPortal: React.FC = () => {
         {/* Top Header */}
         <header
           style={{
-            padding: '24px 32px',
-            borderBottom: '1px solid var(--color-border, #E5E7EB)',
+            flexShrink: 0,
+            padding: '16px 24px',
+            borderBottom: '1px solid #E2E8F0',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '16px',
-            backgroundColor: 'var(--color-surface, #FFFFFF)',
+            gap: '12px',
+            backgroundColor: '#FFFFFF',
             borderTopLeftRadius: '16px',
             borderTopRightRadius: '16px',
           }}
@@ -344,14 +432,14 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: 'var(--color-primary, #FF5A14)',
+                color: '#FF5A14',
               }}
             >
               <ShieldCheck size={24} />
             </div>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '1.05rem', fontWeight: 800, color: 'var(--color-text-primary, #111827)' }}>
+                <span style={{ fontSize: '1.05rem', fontWeight: 800, color: '#0F172A' }}>
                   Fraud & Risk Operations
                 </span>
                 <span
@@ -373,44 +461,44 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                   <Lock size={10} /> 256-bit Encrypted
                 </span>
               </div>
-              <p style={{ margin: '2px 0 0', fontSize: '0.78rem', color: 'var(--color-text-secondary, #6B7280)' }}>
+              <p style={{ margin: '2px 0 0', fontSize: '0.78rem', color: '#64748B' }}>
                 Official Evidence & Transaction Statement Submission Portal
               </p>
             </div>
           </div>
 
           <div style={{ textAlign: 'right' }}>
-            <div style={{ fontSize: '0.72rem', color: 'var(--color-text-secondary, #6B7280)', fontWeight: 600 }}>Case Reference</div>
-            <code style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--color-primary, #FF5A14)', fontFamily: 'monospace' }}>
+            <div style={{ fontSize: '0.72rem', color: '#64748B', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>Case Reference</div>
+            <code style={{ fontSize: '0.88rem', fontWeight: 700, color: '#FF5A14', fontFamily: 'monospace', backgroundColor: '#FFF7ED', padding: '2px 8px', borderRadius: '4px', border: '1px solid #FFEDD5', display: 'inline-block', marginTop: '2px' }}>
               {portalData?.case_reference || 'CASE-****'}
             </code>
           </div>
         </header>
 
         {/* Stepper Progress Bar */}
-        <div style={{ padding: '20px 32px', backgroundColor: 'var(--color-input-background, #F9FAFB)', borderBottom: '1px solid var(--color-border, #E5E7EB)' }}>
+        <div style={{ flexShrink: 0, padding: '12px 24px', backgroundColor: '#F8FAFC', borderBottom: '1px solid #E2E8F0' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'relative' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', zIndex: 1 }}>
               <div style={stepBubbleStyle(step === 'VERIFY_OTP' ? 'active' : 'completed')}>1</div>
-              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'VERIFY_OTP' ? 'var(--color-primary, #FF5A14)' : 'var(--color-text-primary, #111827)' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'VERIFY_OTP' ? '#FF5A14' : '#0F172A' }}>
                 Verify Identity
               </span>
             </div>
 
-            <div style={{ flex: 1, height: '2px', backgroundColor: step !== 'VERIFY_OTP' ? 'var(--color-primary, #FF5A14)' : '#E5E7EB', margin: '0 16px' }} />
+            <div style={{ flex: 1, height: '2px', backgroundColor: step !== 'VERIFY_OTP' ? '#FF5A14' : '#E5E7EB', margin: '0 16px' }} />
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', zIndex: 1 }}>
               <div style={stepBubbleStyle(step === 'FORM_UPLOAD' ? 'active' : step === 'SUCCESS' ? 'completed' : 'pending')}>2</div>
-              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'FORM_UPLOAD' ? 'var(--color-primary, #FF5A14)' : 'var(--color-text-secondary, #6B7280)' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'FORM_UPLOAD' ? '#FF5A14' : '#64748B' }}>
                 Upload & Details
               </span>
             </div>
 
-            <div style={{ flex: 1, height: '2px', backgroundColor: step === 'SUCCESS' ? 'var(--color-primary, #FF5A14)' : '#E5E7EB', margin: '0 16px' }} />
+            <div style={{ flex: 1, height: '2px', backgroundColor: step === 'SUCCESS' ? '#FF5A14' : '#E5E7EB', margin: '0 16px' }} />
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', zIndex: 1 }}>
               <div style={stepBubbleStyle(step === 'SUCCESS' ? 'completed' : 'pending')}>3</div>
-              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'SUCCESS' ? '#10B981' : 'var(--color-text-secondary, #6B7280)' }}>
+              <span style={{ fontSize: '0.82rem', fontWeight: 700, color: step === 'SUCCESS' ? '#10B981' : '#64748B' }}>
                 Confirmation
               </span>
             </div>
@@ -419,15 +507,15 @@ export const EvidenceSubmissionPortal: React.FC = () => {
 
         {/* ── STEP 1: IDENTITY CHALLENGE (OTP) ─────────────────────────────── */}
         {step === 'VERIFY_OTP' && (
-          <div style={{ padding: '36px 32px' }} className="animate-fade-in">
-            <div style={{ textAlign: 'center', maxWidth: '480px', margin: '0 auto 32px' }}>
+          <div style={{ padding: '24px 28px 28px', overflowY: 'auto', flex: 1, minHeight: 0 }} className="animate-fade-in">
+            <div style={{ textAlign: 'center', maxWidth: '480px', margin: '0 auto 16px' }}>
               <div style={iconBadgeStyle('#FF5A14', 'rgba(255, 90, 20, 0.1)')}>
-                <Lock size={32} color="var(--color-primary, #FF5A14)" />
+                <Lock size={22} color="#FF5A14" />
               </div>
-              <h2 style={{ fontSize: '1.25rem', fontWeight: 800, margin: '14px 0 6px', color: 'var(--color-text-primary, #111827)' }}>
+              <h2 style={{ fontSize: '1.15rem', fontWeight: 800, margin: '10px 0 4px', color: '#0F172A' }}>
                 Account Holder Verification
               </h2>
-              <p style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary, #4B5563)', lineHeight: 1.5 }}>
+              <p style={{ fontSize: '0.8rem', color: '#475569', lineHeight: 1.4, margin: 0 }}>
                 To safeguard your account and ensure authorized access, we verify the registered owner before accepting evidence.
               </p>
             </div>
@@ -436,31 +524,31 @@ export const EvidenceSubmissionPortal: React.FC = () => {
             <div
               style={{
                 maxWidth: '480px',
-                margin: '0 auto 28px',
-                padding: '16px 20px',
-                borderRadius: '12px',
-                backgroundColor: 'var(--color-input-background, #F9FAFB)',
-                border: '1px solid var(--color-border, #E5E7EB)',
+                margin: '0 auto 18px',
+                padding: '10px 16px',
+                borderRadius: '10px',
+                backgroundColor: '#F8FAFC',
+                border: '1px solid #E2E8F0',
                 display: 'grid',
                 gridTemplateColumns: '1fr 1fr',
-                gap: '12px',
-                fontSize: '0.82rem',
+                gap: '8px 12px',
+                fontSize: '0.78rem',
               }}
             >
               <div>
-                <span style={{ color: 'var(--color-text-secondary, #6B7280)', display: 'block', fontSize: '0.72rem' }}>Account Name</span>
-                <strong style={{ color: 'var(--color-text-primary, #111827)' }}>{portalData?.customer?.masked_name || 'Account Holder'}</strong>
+                <span style={{ color: '#64748B', display: 'block', fontSize: '0.72rem' }}>Account Name</span>
+                <strong style={{ color: '#0F172A' }}>{portalData?.customer?.masked_name || 'Account Holder'}</strong>
               </div>
               <div>
-                <span style={{ color: 'var(--color-text-secondary, #6B7280)', display: 'block', fontSize: '0.72rem' }}>Registered Contact</span>
-                <strong style={{ color: 'var(--color-text-primary, #111827)' }}>{portalData?.customer?.masked_email || 'Verified Email'}</strong>
+                <span style={{ color: '#64748B', display: 'block', fontSize: '0.72rem' }}>Registered Contact</span>
+                <strong style={{ color: '#0F172A' }}>{portalData?.customer?.masked_email || 'Verified Email'}</strong>
               </div>
               <div>
-                <span style={{ color: 'var(--color-text-secondary, #6B7280)', display: 'block', fontSize: '0.72rem' }}>Flagged Transaction</span>
-                <strong style={{ color: 'var(--color-text-primary, #111827)' }}>{portalData?.transaction_context?.transaction_id_masked || 'TXN-****'}</strong>
+                <span style={{ color: '#64748B', display: 'block', fontSize: '0.72rem' }}>Flagged Transaction</span>
+                <strong style={{ color: '#0F172A' }}>{portalData?.transaction_context?.transaction_id_masked || 'TXN-****'}</strong>
               </div>
               <div>
-                <span style={{ color: 'var(--color-text-secondary, #6B7280)', display: 'block', fontSize: '0.72rem' }}>Disputed Amount</span>
+                <span style={{ color: '#64748B', display: 'block', fontSize: '0.72rem' }}>Disputed Amount</span>
                 <strong style={{ color: '#DC2626' }}>₹{portalData?.transaction_context?.amount?.toLocaleString() || '0.00'}</strong>
               </div>
             </div>
@@ -468,7 +556,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
             {/* OTP Action Area */}
             {!otpSent ? (
               <div style={{ textAlign: 'center', maxWidth: '400px', margin: '0 auto' }}>
-                <p style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary, #4B5563)', marginBottom: '18px' }}>
+                <p style={{ fontSize: '0.85rem', color: '#475569', marginBottom: '18px' }}>
                   Click below to dispatch a 6-digit one-time code to <strong>{portalData?.customer?.masked_email}</strong>.
                 </p>
                 <button
@@ -490,14 +578,14 @@ export const EvidenceSubmissionPortal: React.FC = () => {
               </div>
             ) : (
               <form onSubmit={handleVerifyOtp} style={{ maxWidth: '420px', margin: '0 auto' }}>
-                <div style={{ textAlign: 'center', marginBottom: '16px' }}>
-                  <span style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary, #4B5563)' }}>
+                <div style={{ textAlign: 'center', marginBottom: '12px' }}>
+                  <span style={{ fontSize: '0.8rem', color: '#475569' }}>
                     Enter the 6-digit code sent to <strong>{portalData?.customer?.masked_email}</strong>:
                   </span>
                 </div>
 
                 {/* 6 Digit Input Boxes */}
-                <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', marginBottom: '20px' }}>
+                <div style={{ display: 'flex', gap: '8px', justifyContent: 'center', marginBottom: '14px' }}>
                   {otpDigits.map((digit, idx) => (
                     <input
                       key={idx}
@@ -511,15 +599,15 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                       onKeyDown={(e) => handleOtpKeyDown(idx, e)}
                       autoFocus={idx === 0}
                       style={{
-                        width: '48px',
-                        height: '56px',
+                        width: '42px',
+                        height: '48px',
                         textAlign: 'center',
-                        fontSize: '1.4rem',
+                        fontSize: '1.25rem',
                         fontWeight: 700,
-                        borderRadius: '10px',
-                        border: digit ? '2px solid var(--color-primary, #FF5A14)' : '1px solid var(--color-border, #D1D5DB)',
-                        backgroundColor: 'var(--color-surface, #FFFFFF)',
-                        color: 'var(--color-text-primary, #111827)',
+                        borderRadius: '8px',
+                        border: digit ? '2px solid #FF5A14' : '1px solid #CBD5E1',
+                        backgroundColor: '#FFFFFF',
+                        color: '#0F172A',
                         outline: 'none',
                         transition: 'border-color 0.15s ease',
                       }}
@@ -588,7 +676,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                     style={{
                       background: 'none',
                       border: 'none',
-                      color: otpCooldown > 0 ? '#9CA3AF' : 'var(--color-primary, #FF5A14)',
+                      color: otpCooldown > 0 ? '#9CA3AF' : '#FF5A14',
                       fontSize: '0.8rem',
                       fontWeight: 600,
                       cursor: otpCooldown > 0 ? 'default' : 'pointer',
@@ -608,7 +696,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
 
         {/* ── STEP 2: DETAILS & EVIDENCE UPLOAD FORM ───────────────────────── */}
         {step === 'FORM_UPLOAD' && (
-          <form onSubmit={handleSubmitEvidence} style={{ padding: '32px' }} className="animate-fade-in">
+          <form onSubmit={handleSubmitEvidence} style={{ padding: '24px 32px 36px', overflowY: 'auto', flex: 1, minHeight: 0 }} className="animate-fade-in">
             {/* Required Documents Banner */}
             <div
               style={{
@@ -623,7 +711,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                 <FileText size={18} />
                 <span>Requested Verification Documents</span>
               </div>
-              <p style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary, #4B5563)', margin: '0 0 10px' }}>
+              <p style={{ fontSize: '0.8rem', color: '#475569', margin: '0 0 10px' }}>
                 {portalData?.request_reason || 'Please provide documentation validating your purchase and authorization.'}
               </p>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
@@ -651,8 +739,8 @@ export const EvidenceSubmissionPortal: React.FC = () => {
 
             {/* Section 1: Transaction Details */}
             <div style={{ marginBottom: '28px' }}>
-              <h3 style={{ fontSize: '0.95rem', fontWeight: 800, margin: '0 0 14px', color: 'var(--color-text-primary, #111827)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <CreditCard size={18} color="var(--color-primary, #FF5A14)" />
+              <h3 style={{ fontSize: '0.95rem', fontWeight: 800, margin: '0 0 14px', color: '#0F172A', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <CreditCard size={18} color="#FF5A14" />
                 <span>1. Transaction Statement</span>
               </h3>
 
@@ -705,162 +793,294 @@ export const EvidenceSubmissionPortal: React.FC = () => {
               </div>
             </div>
 
-            {/* Section 2: Interactive Evidence Dropzone */}
+            {/* Section 2: Interactive Evidence Upload (Separate Box per Required Document Type) */}
             <div style={{ marginBottom: '28px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-                <h3 style={{ fontSize: '0.95rem', fontWeight: 800, margin: 0, color: 'var(--color-text-primary, #111827)', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <ImageIcon size={18} color="var(--color-primary, #FF5A14)" />
-                  <span>2. Upload Evidence Artifacts (Images & PDFs)</span>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', flexWrap: 'wrap', gap: '8px' }}>
+                <h3 style={{ fontSize: '0.95rem', fontWeight: 800, margin: 0, color: '#0F172A', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <ImageIcon size={18} color="#FF5A14" />
+                  <span>2. Required Evidence Upload ({requestedDocs.length} Document {requestedDocs.length === 1 ? 'Type' : 'Types'})</span>
                 </h3>
-                <span style={{ fontSize: '0.72rem', color: 'var(--color-text-secondary, #6B7280)' }}>
-                  Max 10MB per file (.png, .jpg, .webp, .pdf)
+                <span style={{ fontSize: '0.72rem', color: '#64748B' }}>
+                  Max 10MB per file (.png, .jpg, .webp, .pdf) • Pre-upload AI validation active
                 </span>
               </div>
 
-              {/* Dropzone Box */}
-              <div
-                style={{
-                  border: '2px dashed var(--color-border, #CBD5E1)',
-                  borderRadius: '12px',
-                  padding: '28px 20px',
-                  textAlign: 'center',
-                  backgroundColor: 'var(--color-input-background, #F8FAFC)',
-                  cursor: 'pointer',
-                  transition: 'border-color 0.2s ease',
-                }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <UploadCloud size={38} style={{ color: 'var(--color-primary, #FF5A14)', margin: '0 auto 10px' }} />
-                <p style={{ margin: '0 0 6px', fontSize: '0.88rem', fontWeight: 700, color: 'var(--color-text-primary, #111827)' }}>
-                  Click to browse files or drag and drop here
-                </p>
-                <p style={{ margin: '0 0 16px', fontSize: '0.78rem', color: 'var(--color-text-secondary, #64748B)' }}>
-                  Upload receipts, invoice PDFs, shipping slips, or government ID cards.
-                </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                {requestedDocs.map((doc, idx) => {
+                  const slot = docSlots[doc.key];
+                  const hasFile = !!slot?.file && slot?.valid;
+                  const isValidating = slot?.validating;
+                  const hasError = !!slot?.error;
 
-                {/* Mobile Camera Fast Action */}
-                <div style={{ display: 'flex', justifyContent: 'center', gap: '12px' }}>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      cameraInputRef.current?.click();
-                    }}
-                    style={{
-                      padding: '8px 14px',
-                      borderRadius: '8px',
-                      backgroundColor: '#FFFFFF',
-                      border: '1px solid var(--color-border, #CBD5E1)',
-                      fontSize: '0.78rem',
-                      fontWeight: 600,
-                      color: 'var(--color-text-primary, #1E293B)',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Camera size={14} color="#FF5A14" />
-                    <span>Snap Photo (Camera)</span>
-                  </button>
-                </div>
-
-                {/* Hidden standard file input */}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt"
-                  style={{ display: 'none' }}
-                  onChange={handleFileSelect}
-                />
-
-                {/* Hidden mobile camera capture input */}
-                <input
-                  ref={cameraInputRef}
-                  type="file"
-                  accept="image/*"
-                  capture="environment"
-                  style={{ display: 'none' }}
-                  onChange={handleFileSelect}
-                />
-              </div>
-
-              {/* Selected Files List with Thumbnails */}
-              {selectedFiles.length > 0 && (
-                <div style={{ marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {selectedFiles.map((file, idx) => {
-                    const isImg = file.type.startsWith('image/');
-                    const previewUrl = isImg ? URL.createObjectURL(file) : null;
-                    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
-
-                    return (
-                      <div
-                        key={idx}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '10px 14px',
-                          borderRadius: '8px',
-                          backgroundColor: '#FFFFFF',
-                          border: '1px solid var(--color-border, #E2E8F0)',
-                          fontSize: '0.82rem',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
-                          {previewUrl ? (
-                            <img
-                              src={previewUrl}
-                              alt="preview"
-                              style={{ width: '40px', height: '40px', borderRadius: '6px', objectFit: 'cover', flexShrink: 0 }}
-                            />
-                          ) : (
-                            <div
-                              style={{
-                                width: '40px',
-                                height: '40px',
-                                borderRadius: '6px',
-                                backgroundColor: '#F1F5F9',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                flexShrink: 0,
-                              }}
-                            >
-                              <FileText size={20} color="#64748B" />
-                            </div>
-                          )}
-
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 600, color: 'var(--color-text-primary, #1E293B)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {file.name}
-                            </div>
-                            <span style={{ fontSize: '0.72rem', color: '#64748B' }}>
-                              {sizeMb} MB · SHA-256 Verified on Upload
+                  return (
+                    <div
+                      key={doc.key || idx}
+                      style={{
+                        borderRadius: '12px',
+                        border: hasError
+                          ? '1.5px solid #FCA5A5'
+                          : hasFile
+                          ? '1.5px solid #86EFAC'
+                          : '1px solid #CBD5E1',
+                        backgroundColor: hasError
+                          ? '#FEF2F2'
+                          : hasFile
+                          ? 'rgba(240, 253, 244, 0.6)'
+                          : '#FFFFFF',
+                        padding: '18px 20px',
+                        boxShadow: '0 1px 3px rgba(0, 0, 0, 0.05)',
+                        transition: 'all 0.2s ease',
+                      }}
+                    >
+                      {/* Box Header */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <div
+                            style={{
+                              width: '28px',
+                              height: '28px',
+                              borderRadius: '6px',
+                              backgroundColor: hasFile ? '#DCFCE7' : '#EFF6FF',
+                              color: hasFile ? '#16A34A' : '#2563EB',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              fontWeight: 700,
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            {idx + 1}
+                          </div>
+                          <div>
+                            <span style={{ fontSize: '0.88rem', fontWeight: 700, color: '#0F172A' }}>
+                              {doc.label}
                             </span>
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveFile(idx)}
-                          style={{
-                            background: 'none',
-                            border: 'none',
-                            color: '#EF4444',
-                            cursor: 'pointer',
-                            padding: '6px',
-                          }}
-                          title="Remove file"
-                        >
-                          <Trash2 size={16} />
-                        </button>
+                        {/* Status Badge */}
+                        <div>
+                          {isValidating ? (
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#2563EB', backgroundColor: '#EFF6FF', padding: '3px 8px', borderRadius: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <RefreshCw size={11} className="animate-spin" /> Validating Relevance...
+                            </span>
+                          ) : hasFile ? (
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#15803D', backgroundColor: '#DCFCE7', padding: '3px 8px', borderRadius: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <CheckCircle2 size={12} /> Verified &amp; Attached
+                            </span>
+                          ) : hasError ? (
+                            <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#B91C1C', backgroundColor: '#FEE2E2', padding: '3px 8px', borderRadius: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <AlertTriangle size={12} /> Irrelevant File
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: '0.72rem', fontWeight: 600, color: '#B45309', backgroundColor: '#FEF3C7', padding: '3px 8px', borderRadius: '12px' }}>
+                              Required Upload
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
+
+                      {/* Error Message if rejected */}
+                      {hasError && (
+                        <div
+                          style={{
+                            padding: '10px 14px',
+                            borderRadius: '8px',
+                            backgroundColor: '#FFFFFF',
+                            border: '1px solid #FCA5A5',
+                            color: '#B91C1C',
+                            fontSize: '0.78rem',
+                            marginBottom: '12px',
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: '8px',
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          <AlertCircle size={16} color="#DC2626" style={{ flexShrink: 0, marginTop: '2px' }} />
+                          <div>
+                            <strong>Validation Notice: </strong>
+                            <span>{slot.error}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Attached File Preview Card */}
+                      {hasFile && slot.file ? (
+                        <div
+                          style={{
+                            padding: '12px 16px',
+                            borderRadius: '8px',
+                            backgroundColor: '#FFFFFF',
+                            border: '1px solid #BBF7D0',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '12px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
+                            {slot.file.type.startsWith('image/') ? (
+                              <img
+                                src={URL.createObjectURL(slot.file)}
+                                alt="preview"
+                                style={{ width: '42px', height: '42px', borderRadius: '6px', objectFit: 'cover', flexShrink: 0, border: '1px solid #E2E8F0' }}
+                              />
+                            ) : (
+                              <div
+                                style={{
+                                  width: '42px',
+                                  height: '42px',
+                                  borderRadius: '6px',
+                                  backgroundColor: '#F1F5F9',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <FileText size={22} color="#059669" />
+                              </div>
+                            )}
+
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: '0.82rem', color: '#1E293B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {slot.file.name}
+                              </div>
+                              <div style={{ fontSize: '0.72rem', color: '#059669', display: 'flex', alignItems: 'center', gap: '4px', marginTop: '2px' }}>
+                                <span>{(slot.file.size / (1024 * 1024)).toFixed(2)} MB</span>
+                                {slot.reason && <span>• {slot.reason}</span>}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const input = document.getElementById(`slot-file-input-${doc.key}`) as HTMLInputElement;
+                                if (input) input.click();
+                              }}
+                              style={{
+                                padding: '6px 10px',
+                                borderRadius: '6px',
+                                backgroundColor: '#F8FAFC',
+                                border: '1px solid #CBD5E1',
+                                fontSize: '0.74rem',
+                                fontWeight: 600,
+                                color: '#334155',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Replace
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleSlotRemoveFile(doc.key)}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#EF4444',
+                                cursor: 'pointer',
+                                padding: '6px',
+                              }}
+                              title="Remove file"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        /* Dropzone for this slot */
+                        <div
+                          style={{
+                            border: '1.5px dashed #CBD5E1',
+                            borderRadius: '8px',
+                            padding: '18px',
+                            textAlign: 'center',
+                            backgroundColor: '#F8FAFC',
+                            cursor: isValidating ? 'wait' : 'pointer',
+                            transition: 'border-color 0.2s ease',
+                          }}
+                          onClick={() => {
+                            if (!isValidating) {
+                              const input = document.getElementById(`slot-file-input-${doc.key}`) as HTMLInputElement;
+                              if (input) input.click();
+                            }
+                          }}
+                        >
+                          <UploadCloud size={30} style={{ color: '#FF5A14', margin: '0 auto 6px' }} />
+                          <p style={{ margin: '0 0 4px', fontSize: '0.82rem', fontWeight: 700, color: '#0F172A' }}>
+                            Click to upload {doc.label} or drag and drop here
+                          </p>
+                          <p style={{ margin: '0 0 10px', fontSize: '0.74rem', color: '#64748B' }}>
+                            Supports PNG, JPG, WEBP, PDF (Max 10MB)
+                          </p>
+
+                          <div style={{ display: 'flex', justifyContent: 'center', gap: '8px' }}>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const cam = document.getElementById(`slot-camera-input-${doc.key}`) as HTMLInputElement;
+                                if (cam) cam.click();
+                              }}
+                              disabled={isValidating}
+                              style={{
+                                padding: '6px 12px',
+                                borderRadius: '6px',
+                                backgroundColor: '#FFFFFF',
+                                border: '1px solid #CBD5E1',
+                                fontSize: '0.74rem',
+                                fontWeight: 600,
+                                color: '#0F172A',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                cursor: isValidating ? 'wait' : 'pointer',
+                              }}
+                            >
+                              <Camera size={13} color="#FF5A14" />
+                              <span>Snap Photo</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Hidden slot file input */}
+                      <input
+                        id={`slot-file-input-${doc.key}`}
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          if (e.target.files && e.target.files[0]) {
+                            handleSlotFileSelect(doc.key, doc.label, e.target.files[0]);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+
+                      {/* Hidden slot camera input */}
+                      <input
+                        id={`slot-camera-input-${doc.key}`}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          if (e.target.files && e.target.files[0]) {
+                            handleSlotFileSelect(doc.key, doc.label, e.target.files[0]);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Section 3: Legal Certification Checkbox */}
@@ -868,8 +1088,8 @@ export const EvidenceSubmissionPortal: React.FC = () => {
               style={{
                 padding: '14px 18px',
                 borderRadius: '10px',
-                backgroundColor: 'var(--color-input-background, #F8FAFC)',
-                border: '1px solid var(--color-border, #E2E8F0)',
+                backgroundColor: '#F8FAFC',
+                border: '1px solid #E2E8F0',
                 marginBottom: '24px',
                 display: 'flex',
                 alignItems: 'flex-start',
@@ -883,7 +1103,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                 onChange={(e) => setCertified(e.target.checked)}
                 style={{ marginTop: '3px', cursor: 'pointer', width: '16px', height: '16px' }}
               />
-              <label htmlFor="legal-cert" style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary, #475569)', lineHeight: 1.5, cursor: 'pointer' }}>
+              <label htmlFor="legal-cert" style={{ fontSize: '0.8rem', color: '#475569', lineHeight: 1.5, cursor: 'pointer' }}>
                 I certify that I am the authorized account holder and that all uploaded documents, images, and transaction statements are genuine, unaltered, and submitted in good faith for compliance review.
               </label>
             </div>
@@ -909,39 +1129,47 @@ export const EvidenceSubmissionPortal: React.FC = () => {
 
             {/* Submission Actions */}
             <div style={{ display: 'flex', gap: '14px', alignItems: 'center' }}>
-              <button
-                type="submit"
-                disabled={submitting || selectedFiles.length === 0 || !certified}
-                style={{
-                  ...primaryButtonStyle,
-                  opacity: submitting || selectedFiles.length === 0 || !certified ? 0.6 : 1,
-                }}
-              >
-                {submitting ? (
-                  <>
-                    <RefreshCw size={18} className="animate-spin" /> Digitally Fingerprinting & Encrypting...
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 size={18} /> Submit Evidence & Transaction Statement
-                  </>
-                )}
-              </button>
+              {(() => {
+                const isSubmitDisabled = submitting || Object.values(docSlots).filter((s) => s.file && s.valid).length === 0 || !certified;
+                return (
+                  <button
+                    type="submit"
+                    disabled={isSubmitDisabled}
+                    style={{
+                      ...primaryButtonStyle,
+                      backgroundColor: isSubmitDisabled ? '#E2E8F0' : '#FF5A14',
+                      color: isSubmitDisabled ? '#94A3B8' : '#FFFFFF',
+                      boxShadow: isSubmitDisabled ? 'none' : '0 4px 14px rgba(255, 90, 20, 0.28)',
+                      cursor: isSubmitDisabled ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {submitting ? (
+                      <>
+                        <RefreshCw size={18} className="animate-spin" /> Digitally Fingerprinting & Encrypting...
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 size={18} /> Submit Evidence & Transaction Statement
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           </form>
         )}
 
         {/* ── STEP 3: SUBMISSION SUCCESS & CONFIRMATION ─────────────────────── */}
         {step === 'SUCCESS' && (
-          <div style={{ padding: '48px 32px', textAlign: 'center' }} className="animate-fade-in">
+          <div style={{ padding: '36px 32px', textAlign: 'center', overflowY: 'auto', flex: 1, minHeight: 0 }} className="animate-fade-in">
             <div style={iconBadgeStyle('#10B981', 'rgba(16, 185, 129, 0.12)')}>
               <CheckCircle2 size={42} color="#10B981" />
             </div>
 
-            <h2 style={{ fontSize: '1.4rem', fontWeight: 800, margin: '18px 0 8px', color: 'var(--color-text-primary, #111827)' }}>
+            <h2 style={{ fontSize: '1.4rem', fontWeight: 800, margin: '18px 0 8px', color: '#0F172A' }}>
               Evidence Successfully Submitted
             </h2>
-            <p style={{ color: 'var(--color-text-secondary, #4B5563)', fontSize: '0.9rem', maxWidth: '520px', margin: '0 auto 24px', lineHeight: 1.6 }}>
+            <p style={{ color: '#475569', fontSize: '0.9rem', maxWidth: '520px', margin: '0 auto 24px', lineHeight: 1.6 }}>
               Thank you. Your documents and transaction statements have been securely archived in our forensic vault and attached to your investigation case.
             </p>
 
@@ -952,17 +1180,17 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                 margin: '0 auto 28px',
                 padding: '20px',
                 borderRadius: '12px',
-                backgroundColor: 'var(--color-input-background, #F9FAFB)',
-                border: '1px solid var(--color-border, #E5E7EB)',
+                backgroundColor: '#F8FAFC',
+                border: '1px solid #E2E8F0',
                 textAlign: 'left',
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
                 <div>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--color-text-secondary, #6B7280)', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 700 }}>
+                  <span style={{ fontSize: '0.72rem', color: '#64748B', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 700 }}>
                     Submission Reference Number
                   </span>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--color-primary, #FF5A14)', fontFamily: 'monospace' }}>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#FF5A14', fontFamily: 'monospace' }}>
                     {submissionReceipt?.submission_reference || 'SUB-179334-XXXX'}
                   </div>
                 </div>
@@ -974,7 +1202,7 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                     padding: '8px 12px',
                     borderRadius: '8px',
                     backgroundColor: '#FFFFFF',
-                    border: '1px solid var(--color-border, #D1D5DB)',
+                    border: '1px solid #CBD5E1',
                     fontSize: '0.75rem',
                     fontWeight: 600,
                     cursor: 'pointer',
@@ -988,13 +1216,13 @@ export const EvidenceSubmissionPortal: React.FC = () => {
                 </button>
               </div>
 
-              <div style={{ borderTop: '1px solid var(--color-border, #E5E7EB)', paddingTop: '12px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.78rem' }}>
+              <div style={{ borderTop: '1px solid #E2E8F0', paddingTop: '12px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.78rem' }}>
                 <div>
-                  <span style={{ color: 'var(--color-text-secondary, #6B7280)' }}>Items Received: </span>
-                  <strong>{submissionReceipt?.items_submitted_count || selectedFiles.length} files + statement</strong>
+                  <span style={{ color: '#64748B' }}>Items Received: </span>
+                  <strong>{submissionReceipt?.items_submitted_count || Object.values(docSlots).filter((s) => s.file).length} files + statement</strong>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--color-text-secondary, #6B7280)' }}>Case Status: </span>
+                  <span style={{ color: '#64748B' }}>Case Status: </span>
                   <strong style={{ color: '#059669' }}>REQUIRES REVIEW</strong>
                 </div>
               </div>
@@ -1031,28 +1259,40 @@ export const EvidenceSubmissionPortal: React.FC = () => {
 // ── STYLE CONSTANTS ─────────────────────────────────────────────────────────
 
 const containerStyle: React.CSSProperties = {
+  colorScheme: 'light',
   minHeight: '100vh',
   width: '100%',
-  backgroundColor: '#0F172A',
+  backgroundColor: '#F1F5F9',
+  backgroundImage: 'radial-gradient(ellipse at 50% 0%, #EFF6FF 0%, #F1F5F9 65%, #E2E8F0 100%)',
+  backgroundAttachment: 'fixed',
+  backgroundSize: 'cover',
   display: 'flex',
+  flexDirection: 'column',
   alignItems: 'center',
   justifyContent: 'center',
-  padding: '24px 16px',
+  padding: '24px 16px 40px',
+  boxSizing: 'border-box',
   fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
+  color: '#0F172A',
+  overflowY: 'auto',
 };
 
 const cardStyle: React.CSSProperties = {
   width: '100%',
   backgroundColor: '#FFFFFF',
   borderRadius: '16px',
-  boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
-  border: '1px solid #1E293B',
+  boxShadow: '0 20px 40px -15px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05)',
+  border: '1px solid #E2E8F0',
+  display: 'flex',
+  flexDirection: 'column',
+  maxHeight: 'calc(100vh - 48px)',
   overflow: 'hidden',
+  margin: 'auto 0',
 };
 
 const iconBadgeStyle = (_color: string, bg: string): React.CSSProperties => ({
-  width: '64px',
-  height: '64px',
+  width: '46px',
+  height: '46px',
   borderRadius: '50%',
   backgroundColor: bg,
   display: 'flex',
@@ -1062,30 +1302,31 @@ const iconBadgeStyle = (_color: string, bg: string): React.CSSProperties => ({
 });
 
 const stepBubbleStyle = (state: 'completed' | 'active' | 'pending'): React.CSSProperties => ({
-  width: '28px',
-  height: '28px',
+  width: '30px',
+  height: '30px',
   borderRadius: '50%',
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'center',
-  fontSize: '0.75rem',
+  fontSize: '0.78rem',
   fontWeight: 700,
   backgroundColor:
     state === 'completed'
       ? '#10B981'
       : state === 'active'
-      ? 'var(--color-primary, #FF5A14)'
+      ? '#FF5A14'
       : '#E2E8F0',
   color: state === 'pending' ? '#64748B' : '#FFFFFF',
+  boxShadow: state === 'active' ? '0 0 0 3px rgba(255, 90, 20, 0.2)' : undefined,
 });
 
 const primaryButtonStyle: React.CSSProperties = {
   width: '100%',
-  padding: '13px 20px',
+  padding: '11px 18px',
   borderRadius: '10px',
-  backgroundColor: 'var(--color-primary, #FF5A14)',
+  backgroundColor: '#FF5A14',
   color: '#FFFFFF',
-  fontSize: '0.9rem',
+  fontSize: '0.92rem',
   fontWeight: 700,
   border: 'none',
   cursor: 'pointer',
@@ -1093,15 +1334,15 @@ const primaryButtonStyle: React.CSSProperties = {
   alignItems: 'center',
   justifyContent: 'center',
   gap: '8px',
-  boxShadow: '0 4px 6px -1px rgba(255, 90, 20, 0.25)',
-  transition: 'transform 0.1s ease',
+  boxShadow: '0 4px 14px rgba(255, 90, 20, 0.28)',
+  transition: 'all 0.15s ease',
 };
 
 const labelStyle: React.CSSProperties = {
   display: 'block',
   fontSize: '0.78rem',
   fontWeight: 700,
-  color: 'var(--color-text-secondary, #475569)',
+  color: '#475569',
   marginBottom: '6px',
 };
 
@@ -1109,9 +1350,9 @@ const inputStyle: React.CSSProperties = {
   width: '100%',
   padding: '10px 14px',
   borderRadius: '8px',
-  border: '1px solid var(--color-border, #CBD5E1)',
-  backgroundColor: 'var(--color-surface, #FFFFFF)',
-  color: 'var(--color-text-primary, #0F172A)',
+  border: '1px solid #CBD5E1',
+  backgroundColor: '#FFFFFF',
+  color: '#0F172A',
   fontSize: '0.85rem',
   outline: 'none',
   boxSizing: 'border-box',

@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState, useRef, useCallback } from 'react';
+import React, { createContext, useContext, useState, useRef, useCallback, useEffect } from 'react';
 import { apiClient } from '../api/client';
+import type { BatchIngestionJob } from '../api/client';
 
 export type TaskType = 'batch_ingest' | 'document_upload';
 export type TaskStatus = 'idle' | 'running' | 'completed' | 'error';
@@ -40,14 +41,46 @@ interface TaskProgressContextType {
   startBatchIngest: (file: File, autoInvestigate: boolean) => Promise<any>;
   startDocumentUpload: (file: File, metadata: DocumentUploadMetadata) => Promise<any>;
   dismissTask: (taskId?: string) => void;
-  latestBatchResult: any | null;
-  setLatestBatchResult: (res: any | null) => void;
+  latestBatchResult: BatchIngestionJob | null;
+  setLatestBatchResult: (res: BatchIngestionJob | null) => void;
   latestDocResult: any | null;
   setLatestDocResult: (res: any | null) => void;
   navigateToTab?: (tab: string, caseId?: string) => void;
 }
 
 const TaskProgressContext = createContext<TaskProgressContextType | undefined>(undefined);
+
+function mapBatchJobToTask(job: BatchIngestionJob): IngestionTask {
+  const status: TaskStatus =
+    job.status === 'COMPLETED' || job.status === 'EMPTY'
+      ? 'completed'
+      : job.status === 'FAILED'
+      ? 'error'
+      : 'running';
+
+  const casesCount = job.triggered_cases?.length || 0;
+  const fallbackMsg =
+    status === 'completed'
+      ? `Ingestion complete! ${job.ingested_count || job.total_rows} records processed, ${casesCount} cases created.`
+      : job.status_message || job.message || `Processing ${job.filename}...`;
+
+  return {
+    id: job.id,
+    type: 'batch_ingest',
+    title: job.filename,
+    status,
+    progress: job.progress_percent ?? job.percent ?? 0,
+    current: job.processed_rows ?? job.current ?? 0,
+    total: job.total_rows ?? job.total ?? 0,
+    unit: 'records',
+    message: job.status_message || job.message || fallbackMsg,
+    itemId: job.current_item_id || undefined,
+    startTime: job.started_at ? new Date(job.started_at).getTime() : Date.now(),
+    completedTime: job.completed_at ? new Date(job.completed_at).getTime() : undefined,
+    result: job,
+    error: job.error_message || undefined,
+  };
+}
 
 export const TaskProgressProvider: React.FC<{
   children: React.ReactNode;
@@ -58,11 +91,111 @@ export const TaskProgressProvider: React.FC<{
   const [isDockMinimized, setIsDockMinimized] = useState<boolean>(false);
   const [isDockVisible, setIsDockVisible] = useState<boolean>(false);
 
-  const [latestBatchResult, setLatestBatchResult] = useState<any | null>(null);
+  const [latestBatchResult, setLatestBatchResult] = useState<BatchIngestionJob | null>(null);
   const [latestDocResult, setLatestDocResult] = useState<any | null>(null);
 
   const activeTaskRef = useRef<IngestionTask | null>(null);
   activeTaskRef.current = activeTask;
+
+  const pollTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  const stopBatchPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const attachBatchJobPolling = useCallback(
+    (initialJob: BatchIngestionJob, showDock: boolean): Promise<BatchIngestionJob> => {
+      stopBatchPolling();
+
+      const initialTask = mapBatchJobToTask(initialJob);
+      setActiveTask(initialTask);
+      setLatestBatchResult(initialJob);
+      if (showDock) {
+        setIsDockVisible(true);
+        setIsDockMinimized(false);
+      }
+
+      if (initialTask.status !== 'running') {
+        setTaskHistory((prev) => [initialTask, ...prev.filter((t) => t.id !== initialTask.id)]);
+        if (initialTask.status === 'error') {
+          return Promise.reject(new Error(initialJob.error_message || 'Batch ingestion failed.'));
+        }
+        return Promise.resolve(initialJob);
+      }
+
+      return new Promise<BatchIngestionJob>((resolve, reject) => {
+        const pollOnce = async () => {
+          if (!isMountedRef.current) {
+            stopBatchPolling();
+            return;
+          }
+          try {
+            const updatedJob = await apiClient.getBatchJobDetails(initialJob.id);
+            if (!isMountedRef.current) return;
+
+            const updatedTask = mapBatchJobToTask(updatedJob);
+            setActiveTask(updatedTask);
+            setLatestBatchResult(updatedJob);
+
+            if (updatedTask.status === 'completed') {
+              stopBatchPolling();
+              setTaskHistory((prev) => [updatedTask, ...prev.filter((t) => t.id !== updatedTask.id)]);
+              resolve(updatedJob);
+            } else if (updatedTask.status === 'error') {
+              stopBatchPolling();
+              setTaskHistory((prev) => [updatedTask, ...prev.filter((t) => t.id !== updatedTask.id)]);
+              reject(new Error(updatedJob.error_message || 'Batch ingestion failed.'));
+            }
+          } catch (pollErr) {
+            console.warn('Batch job polling note:', pollErr);
+          }
+        };
+
+        pollTimerRef.current = window.setInterval(pollOnce, 1500);
+      });
+    },
+    [stopBatchPolling]
+  );
+
+  // Hydrate active or latest batch job for the authenticated user on mount (post-login recovery)
+  useEffect(() => {
+    isMountedRef.current = true;
+    let cancelled = false;
+
+    const hydrateBatchState = async () => {
+      try {
+        const { job } = await apiClient.getActiveOrLatestBatchJob({
+          source_type: 'MANUAL_UPLOAD',
+          scope: 'mine',
+        });
+        if (cancelled || !job) return;
+
+        if (job.status === 'PENDING' || job.status === 'PROCESSING') {
+          attachBatchJobPolling(job, true).catch((err) => {
+            console.warn('Resumed batch job ended with error:', err);
+          });
+        } else {
+          setLatestBatchResult(job);
+          const restoredTask = mapBatchJobToTask(job);
+          setTaskHistory((prev) => [restoredTask, ...prev.filter((t) => t.id !== restoredTask.id)]);
+        }
+      } catch (err) {
+        console.warn('Could not hydrate batch ingestion state:', err);
+      }
+    };
+
+    hydrateBatchState();
+
+    return () => {
+      cancelled = true;
+      isMountedRef.current = false;
+      stopBatchPolling();
+    };
+  }, [attachBatchJobPolling, stopBatchPolling]);
 
   // Dismiss a task from dock
   const dismissTask = useCallback((taskId?: string) => {
@@ -78,88 +211,17 @@ export const TaskProgressProvider: React.FC<{
     }
   }, []);
 
-  // 1. Batch Excel/CSV Ingestion Flow
+  // 1. Batch Excel/CSV Ingestion Flow (persisted background job + polling)
   const startBatchIngest = useCallback(
     async (file: File, autoInvestigate: boolean): Promise<any> => {
-      const taskId = `batch_${Date.now()}`;
-      const newTask: IngestionTask = {
-        id: taskId,
-        type: 'batch_ingest',
-        title: file.name,
-        status: 'running',
-        progress: 8,
-        current: 0,
-        total: 0,
-        unit: 'records',
-        message: `Uploading and parsing ${file.name}...`,
-        startTime: Date.now(),
-      };
-
-      setActiveTask(newTask);
-      setIsDockVisible(true);
-      setIsDockMinimized(false);
-
       const formData = new FormData();
       formData.append('file', file);
       formData.append('auto_investigate', autoInvestigate.toString());
 
-      try {
-        const result = await apiClient.uploadBatchFileStream(formData, (update) => {
-          setActiveTask((prev) => {
-            if (!prev || prev.id !== taskId) return prev;
-            const current = update.current !== undefined ? update.current : prev.current;
-            const total = update.total !== undefined ? update.total : prev.total;
-            const percent = update.percent !== undefined ? update.percent : prev.progress;
-            const message = update.message || prev.message;
-            const itemId = update.item_id || prev.itemId;
-
-            return {
-              ...prev,
-              progress: percent,
-              current,
-              total,
-              message,
-              itemId,
-            };
-          });
-        });
-
-        const totalRows = result.total_rows || result.ingested || 0;
-        const casesCount = result.triggered_cases?.length || 0;
-        const completionMessage = `Ingestion complete! ${result.ingested || totalRows} records processed, ${casesCount} cases created.`;
-
-        const completedTask: IngestionTask = {
-          ...newTask,
-          status: 'completed',
-          progress: 100,
-          current: totalRows,
-          total: totalRows,
-          message: completionMessage,
-          completedTime: Date.now(),
-          result,
-        };
-
-        setActiveTask(completedTask);
-        setLatestBatchResult(result);
-        setTaskHistory((prev) => [completedTask, ...prev.filter((t) => t.id !== taskId)]);
-
-        return result;
-      } catch (err: any) {
-        const errorMsg = err.message || 'Batch ingestion failed.';
-        const failedTask: IngestionTask = {
-          ...newTask,
-          status: 'error',
-          error: errorMsg,
-          message: `Error: ${errorMsg}`,
-          completedTime: Date.now(),
-        };
-
-        setActiveTask(failedTask);
-        setTaskHistory((prev) => [failedTask, ...prev.filter((t) => t.id !== taskId)]);
-        throw err;
-      }
+      const job = await apiClient.startBatchJob(formData);
+      return attachBatchJobPolling(job, true);
     },
-    []
+    [attachBatchJobPolling]
   );
 
   // 2. Private Knowledge Base Document Upload Flow

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   FileSpreadsheet,
   UploadCloud,
@@ -8,20 +8,24 @@ import {
   ArrowRight,
   Cpu,
   Layers,
+  History,
 } from 'lucide-react';
 import { Card } from '../components/common/Card';
 import { Badge } from '../components/common/Badge';
 import { Button } from '../components/common/Button';
 import { apiClient } from '../api/client';
+import type { BatchIngestionJob } from '../api/client';
 import { formatToIST } from '../utils/dateUtils';
 import { useTaskProgress } from '../context/TaskProgressContext';
 
 interface BatchIngestViewProps {
+  currentUser?: { id?: string; name: string; role: string; email: string } | null;
   onNavigateToCase?: (caseId: string) => void;
   onNavigateToQueue?: () => void;
 }
 
 export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
+  currentUser,
   onNavigateToCase,
   onNavigateToQueue
 }) => {
@@ -32,7 +36,10 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
   } = useTaskProgress();
 
   const isBatchRunning = activeTask?.type === 'batch_ingest' && activeTask?.status === 'running';
-  const displayedResult = (activeTask?.type === 'batch_ingest' && activeTask?.result) || latestBatchResult;
+  const liveOrLatestResult =
+    (activeTask?.type === 'batch_ingest' && activeTask?.result) || latestBatchResult;
+
+  const canViewAllUsers = ['ADMIN', 'SUPERVISOR', 'AUDITOR'].includes(currentUser?.role || '');
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [autoInvestigate, setAutoInvestigate] = useState(true);
@@ -41,6 +48,13 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
   // Poller Status State
   const [pollerStatus, setPollerStatus] = useState<any | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
+
+  // Persisted Batch Job History State
+  const [sourceFilter, setSourceFilter] = useState<'MANUAL_UPLOAD' | 'AUTO_POLLER'>('MANUAL_UPLOAD');
+  const [scopeFilter, setScopeFilter] = useState<'mine' | 'all'>('mine');
+  const [batchJobs, setBatchJobs] = useState<BatchIngestionJob[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(false);
+  const [selectedJobDetails, setSelectedJobDetails] = useState<BatchIngestionJob | null>(null);
 
   const fetchPollerStatus = async () => {
     setLoadingStatus(true);
@@ -54,11 +68,64 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
     }
   };
 
+  const fetchBatchJobs = useCallback(async () => {
+    setLoadingJobs(true);
+    try {
+      const res = await apiClient.getBatchJobs({
+        source_type: sourceFilter,
+        scope: sourceFilter === 'MANUAL_UPLOAD' ? scopeFilter : 'all',
+        limit: 12,
+      });
+      setBatchJobs(res.items || []);
+
+      // If viewing Auto-Poller or All Users and no job is selected yet, load the first one
+      if ((sourceFilter === 'AUTO_POLLER' || scopeFilter === 'all') && res.items?.length > 0) {
+        const currentSelectedStillExists =
+          selectedJobDetails && res.items.some((j) => j.id === selectedJobDetails.id);
+        if (!currentSelectedStillExists) {
+          const details = await apiClient.getBatchJobDetails(res.items[0].id);
+          setSelectedJobDetails(details);
+        }
+      } else if (sourceFilter === 'MANUAL_UPLOAD' && scopeFilter === 'mine' && !selectedJobDetails) {
+        // Default view uses live/latest user-scoped result from TaskProgressContext
+      }
+    } catch (err) {
+      console.warn('Could not fetch batch ingestion jobs:', err);
+    } finally {
+      setLoadingJobs(false);
+    }
+  }, [sourceFilter, scopeFilter, selectedJobDetails]);
+
   useEffect(() => {
     fetchPollerStatus();
     const interval = setInterval(fetchPollerStatus, 15000);
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    fetchBatchJobs();
+  }, [fetchBatchJobs, liveOrLatestResult?.id, liveOrLatestResult?.status, liveOrLatestResult?.processed_rows]);
+
+  const handleSelectBatchJob = async (jobId: string) => {
+    if (
+      sourceFilter === 'MANUAL_UPLOAD' &&
+      scopeFilter === 'mine' &&
+      liveOrLatestResult?.id === jobId
+    ) {
+      setSelectedJobDetails(null);
+      return;
+    }
+    try {
+      const details = await apiClient.getBatchJobDetails(jobId);
+      setSelectedJobDetails(details);
+    } catch (err: any) {
+      setError(err.message || 'Could not load batch job details.');
+    }
+  };
+
+  const displayedResult =
+    selectedJobDetails ||
+    (sourceFilter === 'MANUAL_UPLOAD' && scopeFilter === 'mine' ? liveOrLatestResult : null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -75,10 +142,14 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
     }
 
     setError(null);
+    setSourceFilter('MANUAL_UPLOAD');
+    setScopeFilter('mine');
+    setSelectedJobDetails(null);
 
     try {
       await startBatchIngest(selectedFile, autoInvestigate);
       fetchPollerStatus();
+      fetchBatchJobs();
     } catch (err: any) {
       setError(err.message || 'File ingestion failed.');
     }
@@ -426,6 +497,151 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
         </Card> */}
       </div>
 
+      {/* Recent Batch Ingestion History */}
+      <div style={{ marginBottom: '28px' }}>
+        <Card title="Recent Batch Ingestion Runs">
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '12px',
+              marginBottom: '14px',
+            }}
+          >
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <Button
+                variant={sourceFilter === 'MANUAL_UPLOAD' && scopeFilter === 'mine' ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => {
+                  setSourceFilter('MANUAL_UPLOAD');
+                  setScopeFilter('mine');
+                  setSelectedJobDetails(null);
+                }}
+                icon={<History size={14} />}
+              >
+                My Uploads
+              </Button>
+              {canViewAllUsers && (
+                <Button
+                  variant={sourceFilter === 'MANUAL_UPLOAD' && scopeFilter === 'all' ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => {
+                    setSourceFilter('MANUAL_UPLOAD');
+                    setScopeFilter('all');
+                    setSelectedJobDetails(null);
+                  }}
+                >
+                  All Analysts
+                </Button>
+              )}
+              <Button
+                variant={sourceFilter === 'AUTO_POLLER' ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => {
+                  setSourceFilter('AUTO_POLLER');
+                  setSelectedJobDetails(null);
+                }}
+              >
+                Auto-Polled Batches
+              </Button>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={fetchBatchJobs}
+              icon={<RefreshCw size={13} className={loadingJobs ? 'animate-spin' : ''} />}
+            >
+              Refresh History
+            </Button>
+          </div>
+
+          {batchJobs.length === 0 ? (
+            <div style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary)', padding: '8px 0' }}>
+              No persisted batch ingestion runs found for this filter yet.
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: '10px', overflowX: 'auto', paddingBottom: '4px' }}>
+              {batchJobs.map((job) => {
+                const isSelected = displayedResult?.id === job.id;
+                const isJobRunning = job.status === 'PROCESSING' || job.status === 'PENDING';
+                return (
+                  <button
+                    key={job.id}
+                    type="button"
+                    onClick={() => handleSelectBatchJob(job.id)}
+                    style={{
+                      minWidth: '230px',
+                      textAlign: 'left',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-sm)',
+                      border: isSelected
+                        ? '1px solid var(--color-primary)'
+                        : '1px solid var(--color-border)',
+                      backgroundColor: isSelected
+                        ? 'rgba(255, 90, 20, 0.08)'
+                        : 'var(--color-input-background)',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          fontSize: '0.84rem',
+                          color: 'var(--color-text-primary)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          maxWidth: '145px',
+                        }}
+                        title={job.filename}
+                      >
+                        {job.filename}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: '0.68rem',
+                          fontWeight: 700,
+                          padding: '2px 6px',
+                          borderRadius: '999px',
+                          backgroundColor:
+                            job.status === 'FAILED'
+                              ? 'rgba(239, 68, 68, 0.15)'
+                              : isJobRunning
+                              ? 'rgba(59, 130, 246, 0.15)'
+                              : 'rgba(16, 185, 129, 0.15)',
+                          color:
+                            job.status === 'FAILED'
+                              ? '#EF4444'
+                              : isJobRunning
+                              ? '#3B82F6'
+                              : '#10B981',
+                        }}
+                      >
+                        {isJobRunning ? `${job.progress_percent}%` : job.status}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--color-text-secondary)' }}>
+                      {job.ingested_count} / {job.total_rows} ingested
+                      {job.created_by_name ? ` · ${job.created_by_name}` : ''}
+                    </div>
+                    <div style={{ fontSize: '0.71rem', color: 'var(--color-text-secondary)' }}>
+                      {formatToIST(job.created_at, { fallback: 'Just now' })}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
+
       {/* Ingestion Results & Case Table */}
       {displayedResult && (
         <div style={{ marginBottom: '32px' }} className="animate-fade-in">
@@ -433,9 +649,24 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
             style={{
               padding: '16px 20px',
               borderRadius: 'var(--radius-md)',
-              backgroundColor: 'rgba(16, 185, 129, 0.1)',
-              border: '1px solid #10B981',
-              color: '#10B981',
+              backgroundColor:
+                displayedResult.status === 'FAILED'
+                  ? 'rgba(239, 68, 68, 0.1)'
+                  : displayedResult.status === 'PROCESSING' || displayedResult.status === 'PENDING'
+                  ? 'rgba(59, 130, 246, 0.1)'
+                  : 'rgba(16, 185, 129, 0.1)',
+              border:
+                displayedResult.status === 'FAILED'
+                  ? '1px solid #EF4444'
+                  : displayedResult.status === 'PROCESSING' || displayedResult.status === 'PENDING'
+                  ? '1px solid #3B82F6'
+                  : '1px solid #10B981',
+              color:
+                displayedResult.status === 'FAILED'
+                  ? '#EF4444'
+                  : displayedResult.status === 'PROCESSING' || displayedResult.status === 'PENDING'
+                  ? '#3B82F6'
+                  : '#10B981',
               fontWeight: 700,
               fontSize: '0.95rem',
               marginBottom: '20px',
@@ -446,7 +677,10 @@ export const BatchIngestView: React.FC<BatchIngestViewProps> = ({
               gap: '10px',
             }}
           >
-            <div>{displayedResult.message}</div>
+            <div>
+              {displayedResult.filename ? `[${displayedResult.filename}] ` : ''}
+              {displayedResult.message || displayedResult.status_message}
+            </div>
             {onNavigateToQueue && (
               <Button variant="secondary" size="sm" onClick={onNavigateToQueue} icon={<ArrowRight size={14} />}>
                 Go to Case Queue

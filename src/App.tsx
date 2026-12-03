@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { ThemeProvider } from './context/ThemeContext';
 import { LoadingProvider /*, useGlobalLoader */ } from './context/LoadingContext';
 import { Sidebar } from './components/layout/Sidebar';
@@ -8,6 +8,8 @@ import { DashboardView } from './views/DashboardView';
 import { QueueView } from './views/QueueView';
 import { CaseDetailView } from './views/CaseDetailView';
 import { ActionHistoryView } from './views/ActionHistoryView';
+import { EscalationsView } from './views/EscalationsView';
+import { NotificationCenter } from './components/common/NotificationCenter';
 // import { IntegrationsView } from './views/IntegrationsView';
 // import { SimulatorView } from './views/SimulatorView';
 import { AdminManagementView } from './views/AdminManagementView';
@@ -27,16 +29,82 @@ interface User {
 }
 
 function AppInner() {
-  const [page, setPage] = useState<Page>('landing');
-  const [user, setUser] = useState<User | null>(null);
-  const [currentTab, setCurrentTab] = useState<string>('dashboard');
-  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
-  // const { showLoader, hideLoader } = useGlobalLoader();
+  // Session Persistence across browser refresh
+  const [user, setUser] = useState<User | null>(() => {
+    try {
+      const saved = localStorage.getItem('fraudops_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
 
-  const handleLogin = (u: User) => {
-    setUser(u);
+  const [page, setPage] = useState<Page>(() => {
+    try {
+      const savedUser = localStorage.getItem('fraudops_user');
+      const savedPage = localStorage.getItem('fraudops_page') as Page;
+      if (savedUser && savedPage === 'app') {
+        return 'app';
+      }
+      return 'landing';
+    } catch {
+      return 'landing';
+    }
+  });
+
+  const [currentTab, setCurrentTab] = useState<string>(() => {
+    try {
+      const savedTab = localStorage.getItem('fraudops_tab');
+      return savedTab || 'dashboard';
+    } catch {
+      return 'dashboard';
+    }
+  });
+
+  const [selectedCaseId, setSelectedCaseId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('fraudops_case_id') || null;
+    } catch {
+      return null;
+    }
+  });
+
+  // Synchronize authentication and view state with localStorage
+  useEffect(() => {
+    if (user) {
+      localStorage.setItem('fraudops_user', JSON.stringify(user));
+    } else {
+      localStorage.removeItem('fraudops_user');
+    }
+  }, [user]);
+
+  useEffect(() => {
+    localStorage.setItem('fraudops_page', page);
+  }, [page]);
+
+  useEffect(() => {
+    localStorage.setItem('fraudops_tab', currentTab);
+  }, [currentTab]);
+
+  useEffect(() => {
+    if (selectedCaseId) {
+      localStorage.setItem('fraudops_case_id', selectedCaseId);
+    } else {
+      localStorage.removeItem('fraudops_case_id');
+    }
+  }, [selectedCaseId]);
+
+  const handleLogin = (u: User & { token?: string }) => {
+    const cleanUser: User = { id: u.id, name: u.name, role: u.role, email: u.email };
+    setUser(cleanUser);
     setCurrentTab('dashboard');
     setPage('app');
+    localStorage.setItem('fraudops_user', JSON.stringify(cleanUser));
+    if (u.token) {
+      localStorage.setItem('fraudops_token', u.token);
+    }
+    localStorage.setItem('fraudops_page', 'app');
+    localStorage.setItem('fraudops_tab', 'dashboard');
   };
 
   const handleLogout = () => {
@@ -44,17 +112,26 @@ function AppInner() {
     setCurrentTab('dashboard');
     setSelectedCaseId(null);
     setPage('landing');
+    localStorage.removeItem('fraudops_user');
+    localStorage.removeItem('fraudops_token');
+    localStorage.removeItem('fraudops_page');
+    localStorage.removeItem('fraudops_tab');
+    localStorage.removeItem('fraudops_case_id');
   };
 
   const handleNavigate = (tab: string, caseId?: string) => {
     if (caseId) {
       setSelectedCaseId(caseId);
       setCurrentTab('casedetail');
+      localStorage.setItem('fraudops_tab', 'casedetail');
+      localStorage.setItem('fraudops_case_id', caseId);
     } else {
       if (tab === 'queue') {
         setSelectedCaseId(null);
+        localStorage.removeItem('fraudops_case_id');
       }
       setCurrentTab(tab);
+      localStorage.setItem('fraudops_tab', tab);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -62,6 +139,8 @@ function AppInner() {
   const handleSelectCase = (caseId: string) => {
     setSelectedCaseId(caseId);
     setCurrentTab('casedetail');
+    localStorage.setItem('fraudops_tab', 'casedetail');
+    localStorage.setItem('fraudops_case_id', caseId);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -154,8 +233,15 @@ function AppInner() {
               </span>
             </div>
 
-            {/* Right side controls: Global Loader preview + user pill */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            {/* Right side controls: Notification Center + user pill */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              {/* In-App Real-time Notification Center */}
+              <NotificationCenter
+                currentUser={user}
+                onSelectCase={handleSelectCase}
+                onNavigateEscalations={() => handleNavigate('escalations')}
+              />
+
               {/* User info pill */}
               <div
                 style={{
@@ -218,6 +304,12 @@ function AppInner() {
                 onSelectCase={handleSelectCase}
               />
             )}
+            {currentTab === 'escalations' && (
+              <EscalationsView
+                onSelectCase={handleSelectCase}
+                currentUser={user}
+              />
+            )}
             {currentTab === 'casedetail' && selectedCaseId && (
               <CaseDetailView
                 caseId={selectedCaseId}
@@ -228,7 +320,7 @@ function AppInner() {
                 currentUser={user}
               />
             )}
-            {currentTab === 'actions' && <ActionHistoryView />}
+            {currentTab === 'actions' && <ActionHistoryView onNavigateToCase={handleSelectCase} />}
             {/* {currentTab === 'integrations' && <IntegrationsView />} */}
             {/* {currentTab === 'simulator' && (
               <SimulatorView
@@ -240,6 +332,7 @@ function AppInner() {
             )} */}
             {currentTab === 'batch-ingest' && (
               <BatchIngestView
+                currentUser={user}
                 onNavigateToCase={handleSelectCase}
                 onNavigateToQueue={() => {
                   setSelectedCaseId(null);
@@ -302,6 +395,7 @@ function getPageTitle(tab: string): string {
   const titles: Record<string, string> = {
     dashboard: 'Analytics Dashboard',
     queue: 'Case Queue',
+    escalations: 'Escalation Desk',
     casedetail: 'Case Detail',
     'batch-ingest': 'Batch Excel/CSV Ingestion & Live Auto-Trigger',
     actions: 'Action History',
@@ -317,6 +411,7 @@ function getPageSubtitle(tab: string, caseId: string | null): string {
   const subs: Record<string, string> = {
     dashboard: 'Live investigation metrics & KPIs',
     queue: 'Review and triage active fraud cases',
+    escalations: 'Senior Fraud Committee triage, decision authorization & executive oversight',
     'batch-ingest': 'Upload transaction files, monitor batch ingestion, and verify autonomous trigger execution',
     actions: 'Full audit trail of analyst decisions',
     integrations: 'System health & backend services',

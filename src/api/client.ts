@@ -58,6 +58,28 @@ export interface PersonaUser {
   demo_password?: string;
 }
 
+export interface AppNotificationItem {
+  id: string;
+  recipient_role?: string;
+  recipient_user_id?: string;
+  case_id?: string;
+  title: string;
+  message: string;
+  sender_name?: string;
+  sender_role?: string;
+  sender_email?: string;
+  target_user_id?: string;
+  category: string;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface NotificationListResponse {
+  items: AppNotificationItem[];
+  unread_count: number;
+  total: number;
+}
+
 export interface CompanyPolicy {
   id: string;
   document_key: string;
@@ -94,7 +116,106 @@ export interface SectionSummary {
   active_parameters: number;
 }
 
+export interface MicroserviceConnector {
+  id: string;
+  service_key: string;
+  service_name: string;
+  service_category: string;
+  description: string;
+  http_method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
+  base_url: string;
+  endpoint_path: string;
+  full_url?: string;
+  auth_type: 'NONE' | 'BEARER_TOKEN' | 'API_KEY' | 'BASIC_AUTH' | 'CUSTOM_HEADER';
+  auth_header_key?: string;
+  token_preview?: string;
+  auth_token?: string;
+  auth_token_raw?: string;
+  custom_headers?: Record<string, string>;
+  sample_payload?: any;
+  sample_response?: any;
+  payload_schema?: string;
+  timeout_ms: number;
+  retry_count: number;
+  is_mock_enabled: boolean;
+  is_active: boolean;
+  health_status: 'HEALTHY' | 'DEGRADED' | 'UNAVAILABLE' | 'UNKNOWN';
+  last_tested_at?: string;
+  last_latency_ms?: number;
+  last_status_code?: number;
+  last_error_message?: string;
+  created_at?: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface ConnectorTestResult {
+  success: boolean;
+  execution_mode: 'MOCK_SIMULATION' | 'LIVE_NETWORK' | 'LIVE_DATABASE_SERVICE';
+  target_url: string;
+  http_method: string;
+  status_code: number;
+  latency_ms: number;
+  headers_sent: Record<string, string>;
+  payload_sent?: any;
+  response_body?: any;
+  error?: string;
+  hint?: string;
+  tested_at: string;
+  health_status: 'HEALTHY' | 'DEGRADED' | 'UNAVAILABLE';
+}
+
+export interface BatchIngestionJob {
+  id: string;
+  job_id: string;
+  filename: string;
+  source_type: 'MANUAL_UPLOAD' | 'AUTO_POLLER' | string;
+  status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'EMPTY' | string;
+  auto_investigate: boolean;
+  total_rows: number;
+  processed_rows: number;
+  current: number;
+  total: number;
+  ingested_count: number;
+  ingested: number;
+  failed_count: number;
+  progress_percent: number;
+  percent: number;
+  current_item_id?: string | null;
+  message: string;
+  status_message: string;
+  error_message?: string | null;
+  created_by_user_id?: string | null;
+  created_by_name?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  triggered_cases?: any[];
+  errors?: Array<{ row_number: number; user_id?: string; email?: string; error: string }>;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+
+function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  try {
+    const token = localStorage.getItem('fraudops_token');
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    const rawUser = localStorage.getItem('fraudops_user');
+    if (rawUser) {
+      const parsed = JSON.parse(rawUser);
+      if (parsed?.id) {
+        headers['X-User-Id'] = parsed.id;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return headers;
+}
 
 export const apiClient = {
   async getHealth() {
@@ -216,6 +337,12 @@ export const apiClient = {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.message || 'Failed to dispatch trigger');
     }
+    return res.json();
+  },
+
+  async getActionDetails(actionId: string) {
+    const res = await fetch(`${API_BASE}/actions/${actionId}/details`);
+    if (!res.ok) throw new Error(`Failed to fetch action details for ${actionId}`);
     return res.json();
   },
 
@@ -420,6 +547,68 @@ export const apiClient = {
     return `${API_BASE}/ingest/template`;
   },
 
+  async startBatchJob(formData: FormData): Promise<BatchIngestionJob> {
+    const res = await fetch(`${API_BASE}/ingest/jobs`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: formData,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to start batch ingestion job');
+    }
+    return res.json();
+  },
+
+  async getBatchJobs(params: {
+    source_type?: string;
+    scope?: 'mine' | 'all';
+    limit?: number;
+  } = {}): Promise<{ items: BatchIngestionJob[]; scope: string; source_type: string }> {
+    const query = new URLSearchParams();
+    if (params.source_type) query.set('source_type', params.source_type);
+    if (params.scope) query.set('scope', params.scope);
+    if (params.limit) query.set('limit', String(params.limit));
+
+    const res = await fetch(`${API_BASE}/ingest/jobs?${query.toString()}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch batch ingestion jobs');
+    }
+    return res.json();
+  },
+
+  async getBatchJobDetails(jobId: string): Promise<BatchIngestionJob> {
+    const res = await fetch(`${API_BASE}/ingest/jobs/${encodeURIComponent(jobId)}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch batch ingestion job details');
+    }
+    return res.json();
+  },
+
+  async getActiveOrLatestBatchJob(params: {
+    source_type?: string;
+    scope?: 'mine' | 'all';
+  } = {}): Promise<{ job: BatchIngestionJob | null }> {
+    const query = new URLSearchParams();
+    if (params.source_type) query.set('source_type', params.source_type);
+    if (params.scope) query.set('scope', params.scope);
+
+    const res = await fetch(`${API_BASE}/ingest/jobs/active?${query.toString()}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch active batch job');
+    }
+    return res.json();
+  },
+
   // -------------------------------------------------------------
   // Knowledge Base & Private Document RAG
   // -------------------------------------------------------------
@@ -621,6 +810,23 @@ export const apiClient = {
     return res.json();
   },
 
+    async validateDocumentRelevance(formData: FormData): Promise<{
+    is_relevant: boolean;
+    confidence: number;
+    detected_type: string;
+    reason: string;
+  }> {
+    const res = await fetch(`${API_BASE}/portal/validate-document`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.reason || err.message || 'Document validation check failed');
+    }
+    return res.json();
+  },
+
   async submitPortalEvidence(formData: FormData): Promise<{
     success: boolean;
     submission_reference: string;
@@ -637,6 +843,138 @@ export const apiClient = {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.message || 'Failed to submit evidence');
+    }
+    return res.json();
+  },
+
+  // --- Notifications & Escalation Desk Endpoints ---
+  async getNotifications(role?: string, userId?: string): Promise<NotificationListResponse> {
+    const params = new URLSearchParams();
+    if (role) params.set('role', role);
+    if (userId) params.set('user_id', userId);
+    const res = await fetch(`${API_BASE}/notifications?${params.toString()}`);
+    if (!res.ok) throw new Error('Failed to fetch notifications');
+    return res.json();
+  },
+
+  async markNotificationRead(id: string): Promise<void> {
+    await fetch(`${API_BASE}/notifications/${id}/read`, { method: 'POST' });
+  },
+
+  async markAllNotificationsRead(role?: string, userId?: string): Promise<void> {
+    await fetch(`${API_BASE}/notifications/read-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role, user_id: userId }),
+    });
+  },
+
+  async getEscalationStats(): Promise<{
+    total_escalated: number;
+    critical_escalations: number;
+    high_escalations: number;
+    active_cases: any[];
+  }> {
+    const res = await fetch(`${API_BASE}/notifications/escalations/stats`);
+    if (!res.ok) throw new Error('Failed to fetch escalation stats');
+    return res.json();
+  },
+
+  // -------------------------------------------------------------
+  // Dynamic Microservice Connectors & API Registry
+  // -------------------------------------------------------------
+  async getConnectors(category?: string, search?: string, isActive?: boolean): Promise<MicroserviceConnector[]> {
+    const params = new URLSearchParams();
+    if (category && category !== 'ALL') params.set('category', category);
+    if (search) params.set('search', search);
+    if (isActive !== undefined) params.set('is_active', String(isActive));
+    const res = await fetch(`${API_BASE}/admin/connectors?${params.toString()}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch microservice connectors');
+    }
+    return res.json();
+  },
+
+  async getConnector(id: string): Promise<MicroserviceConnector> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to fetch connector details');
+    }
+    return res.json();
+  },
+
+  async createConnector(data: Partial<MicroserviceConnector>): Promise<MicroserviceConnector> {
+    const res = await fetch(`${API_BASE}/admin/connectors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to register microservice connector');
+    }
+    return res.json();
+  },
+
+  async updateConnector(id: string, data: Partial<MicroserviceConnector>): Promise<MicroserviceConnector> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to update connector configuration');
+    }
+    return res.json();
+  },
+
+  async deleteConnector(id: string): Promise<{ message: string }> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to delete connector');
+    }
+    return res.json();
+  },
+
+  async toggleMockConnector(id: string): Promise<{ id: string; service_key: string; is_mock_enabled: boolean; message: string }> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}/toggle-mock`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to toggle mock mode');
+    }
+    return res.json();
+  },
+
+  async toggleActiveConnector(id: string, isActive?: boolean): Promise<{ id: string; service_key: string; is_active: boolean; message: string }> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}/toggle-active`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(isActive !== undefined ? { is_active: isActive } : {}),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to toggle active state');
+    }
+    return res.json();
+  },
+
+  async testConnector(id: string, customPayload?: any, testParams?: Record<string, string>): Promise<ConnectorTestResult> {
+    const res = await fetch(`${API_BASE}/admin/connectors/${id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ custom_payload: customPayload, test_params: testParams }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || 'Failed to execute probe on connector');
     }
     return res.json();
   }
